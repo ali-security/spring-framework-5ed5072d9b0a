@@ -129,6 +129,53 @@ public class PathResourceLookupFunctionTests {
 		assertNoResource(function, "/resources/child/%2E%2E%2F%2E%2E%2Fsecret.txt");
 	}
 
+	@Test  // CVE-2024-38819
+	public void rejectsEncodedPathTraversal(@TempDir Path temporaryFolder) throws Exception {
+		Files.write(temporaryFolder.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path locationFolder = Files.createDirectory(temporaryFolder.resolve("public"));
+		Files.write(locationFolder.resolve("response.txt"), "public".getBytes(StandardCharsets.UTF_8));
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(locationFolder.toString() + "/"));
+
+		// A legitimate resource under the location is still served
+		assertResource(function, "/resources/response.txt", locationFolder.resolve("response.txt"));
+
+		// Encoded "//../": StringUtils#cleanPath cancels the ".." against the empty
+		// path segment, while the file system does not, escaping the location
+		assertNoResource(function, "/resources/%2F%2F..%2Fsecret.txt");
+		assertNoResource(function, "/resources/%2F%2F%2E%2E%2Fsecret.txt");
+		assertNoResource(function, "/resources/%252F%252F%252E%252E%252Fsecret.txt");
+
+		// Encoded and double encoded "../"
+		assertNoResource(function, "/resources/%2E%2E%2Fsecret.txt");
+		assertNoResource(function, "/resources/%252E%252E%252Fsecret.txt");
+		assertNoResource(function, "/resources/%2E%2E%2F%2E%2E%2Fsecret.txt");
+	}
+
+	@Test  // CVE-2024-38819
+	public void rejectsPathTraversalThroughSymbolicLink(@TempDir Path temporaryFolder) throws Exception {
+		Files.write(temporaryFolder.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path linkedFolder = Files.createDirectory(temporaryFolder.resolve("linked"));
+		Files.write(linkedFolder.resolve("response.txt"), "public".getBytes(StandardCharsets.UTF_8));
+		Path locationFolder = Files.createDirectory(temporaryFolder.resolve("public"));
+		Files.createSymbolicLink(locationFolder.resolve("link"), linkedFolder);
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(locationFolder.toString() + "/"));
+
+		// Resources reachable through the symbolic link are still served
+		assertResource(function, "/resources/link/response.txt", locationFolder.resolve("link").resolve("response.txt"));
+
+		// "link/.." resolves to the parent of the link target on the file system, while
+		// StringUtils#cleanPath lexically cancels the ".." against the "link" segment
+		assertNoResource(function, "/resources/link/../secret.txt");
+		assertNoResource(function, "/resources/link/%2e%2e/secret.txt");
+		assertNoResource(function, "/resources/link/%2E%2E/secret.txt");
+		assertNoResource(function, "/resources/link%2F%2E%2E%2Fsecret.txt");
+		assertNoResource(function, "/resources/link/%252E%252E/secret.txt");
+	}
+
 	private void assertResource(PathResourceLookupFunction function, String requestUri, Path expected) {
 		StepVerifier.create(function.apply(rawPathRequest(requestUri)))
 				.expectNextMatches(resource -> {
