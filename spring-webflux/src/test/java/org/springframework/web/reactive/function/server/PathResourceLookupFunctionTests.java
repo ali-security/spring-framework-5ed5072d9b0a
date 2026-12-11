@@ -18,15 +18,22 @@ package org.springframework.web.reactive.function.server;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
+import org.springframework.http.HttpMethod;
 import org.springframework.web.testfixture.http.server.reactive.MockServerHttpRequest;
 import org.springframework.web.testfixture.server.MockServerWebExchange;
 
@@ -93,6 +100,60 @@ public class PathResourceLookupFunctionTests {
 		StepVerifier.create(result)
 				.expectComplete()
 				.verify();
+	}
+
+	@Test  // CVE-2024-38816
+	public void fileSystemResourceWithEncodedTraversal(@TempDir Path temporaryFolder) throws Exception {
+		Files.write(temporaryFolder.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path locationFolder = Files.createDirectory(temporaryFolder.resolve("public"));
+		Files.createDirectory(locationFolder.resolve("child"));
+		Files.write(locationFolder.resolve("response.txt"), "public".getBytes(StandardCharsets.UTF_8));
+		Files.write(locationFolder.resolve("foo bar.txt"), "public".getBytes(StandardCharsets.UTF_8));
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(locationFolder.toString() + "/"));
+
+		// Resources under the location are still served, encoded names included
+		assertResource(function, "/resources/response.txt", locationFolder.resolve("response.txt"));
+		assertResource(function, "/resources/foo%20bar.txt", locationFolder.resolve("foo bar.txt"));
+
+		// Encoded "//" ahead of "../": StringUtils#cleanPath cancels the ".." against the
+		// empty path segment, while the file system collapses "//" and escapes the location
+		assertNoResource(function, "/resources/%2F%2F..%2Fsecret.txt");
+		assertNoResource(function, "/resources/%2F%2F%2E%2E%2Fsecret.txt");
+		assertNoResource(function, "/resources/child/%2F..%2F..%2Fsecret.txt");
+		assertNoResource(function, "/resources/child%2F%2F..%2F..%2Fsecret.txt");
+
+		// Encoded "../"
+		assertNoResource(function, "/resources/%2E%2E%2Fsecret.txt");
+		assertNoResource(function, "/resources/child/%2E%2E%2F%2E%2E%2Fsecret.txt");
+	}
+
+	private void assertResource(PathResourceLookupFunction function, String requestUri, Path expected) {
+		StepVerifier.create(function.apply(rawPathRequest(requestUri)))
+				.expectNextMatches(resource -> {
+					try {
+						return expected.toFile().equals(resource.getFile());
+					}
+					catch (IOException ex) {
+						return false;
+					}
+				})
+				.expectComplete()
+				.verify();
+	}
+
+	private void assertNoResource(PathResourceLookupFunction function, String requestUri) {
+		StepVerifier.create(function.apply(rawPathRequest(requestUri)))
+				.expectComplete()
+				.verify();
+	}
+
+	private ServerRequest rawPathRequest(String requestUri) {
+		// Use the URI variant to keep the raw, encoded request path as-is
+		MockServerHttpRequest mockRequest =
+				MockServerHttpRequest.method(HttpMethod.GET, URI.create("https://localhost" + requestUri)).build();
+		return new DefaultServerRequest(MockServerWebExchange.from(mockRequest), Collections.emptyList());
 	}
 
 	@Test

@@ -17,15 +17,23 @@
 package org.springframework.web.servlet.function;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.Optional;
 import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.DefaultResourceLoader;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
+import org.springframework.web.context.support.ServletContextResource;
 import org.springframework.web.testfixture.servlet.MockHttpServletRequest;
+import org.springframework.web.testfixture.servlet.MockServletContext;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -88,6 +96,65 @@ public class PathResourceLookupFunctionTests {
 
 		Optional<Resource> result = function.apply(request);
 		assertThat(result.isPresent()).isFalse();
+	}
+
+	@Test  // CVE-2024-38816
+	public void fileSystemResourceWithEncodedTraversal(@TempDir Path temporaryFolder) throws Exception {
+		Files.write(temporaryFolder.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path locationFolder = Files.createDirectory(temporaryFolder.resolve("public"));
+		Files.createDirectory(locationFolder.resolve("child"));
+		Files.write(locationFolder.resolve("response.txt"), "public".getBytes(StandardCharsets.UTF_8));
+		Files.write(locationFolder.resolve("foo bar.txt"), "public".getBytes(StandardCharsets.UTF_8));
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(locationFolder.toString() + "/"));
+
+		// Resources under the location are still served, encoded names included
+		Optional<Resource> result = function.apply(request("/resources/response.txt"));
+		assertThat(result.isPresent()).isTrue();
+		assertThat(result.get().getFile()).isEqualTo(locationFolder.resolve("response.txt").toFile());
+
+		result = function.apply(request("/resources/foo%20bar.txt"));
+		assertThat(result.isPresent()).isTrue();
+		assertThat(result.get().getFile()).isEqualTo(locationFolder.resolve("foo bar.txt").toFile());
+
+		// The servlet lookup path is decoded once already, so the request needs a
+		// double encoded "//" ahead of "../" for the lookup function to decode it:
+		// StringUtils#cleanPath cancels the ".." against the empty path segment,
+		// while the file system collapses "//" and escapes the location
+		assertThat(function.apply(request("/resources/%252F%252F..%252Fsecret.txt"))).isEmpty();
+		assertThat(function.apply(request("/resources/%252F%252F%252E%252E%252Fsecret.txt"))).isEmpty();
+		assertThat(function.apply(request("/resources/child/%252F..%252F..%252Fsecret.txt"))).isEmpty();
+		assertThat(function.apply(request("/resources/child%252F%252F..%252F..%252Fsecret.txt"))).isEmpty();
+
+		// Double encoded "../"
+		assertThat(function.apply(request("/resources/%252E%252E%252Fsecret.txt"))).isEmpty();
+		assertThat(function.apply(request("/resources/child/%252E%252E%252F%252E%252E%252Fsecret.txt"))).isEmpty();
+	}
+
+	@Test
+	public void servletContextResource() throws Exception {
+		MockServletContext servletContext =
+				new MockServletContext("org/springframework/web/servlet/function", new DefaultResourceLoader());
+
+		PathResourceLookupFunction function =
+				new PathResourceLookupFunction("/resources/**", new ServletContextResource(servletContext, "/"));
+
+		Optional<Resource> result = function.apply(request("/resources/response.txt"));
+		assertThat(result.isPresent()).isTrue();
+		assertThat(result.get()).isInstanceOf(ServletContextResource.class);
+		assertThat(((ServletContextResource) result.get()).getPath()).isEqualTo("/response.txt");
+
+		result = function.apply(request("/resources/child/response.txt"));
+		assertThat(result.isPresent()).isTrue();
+		assertThat(((ServletContextResource) result.get()).getPath()).isEqualTo("/child/response.txt");
+
+		assertThat(function.apply(request("/resources/%252E%252E%252Fresponse.txt"))).isEmpty();
+	}
+
+	private static ServerRequest request(String requestUri) {
+		MockHttpServletRequest servletRequest = new MockHttpServletRequest("GET", requestUri);
+		return new DefaultServerRequest(servletRequest, Collections.emptyList());
 	}
 
 	@Test
